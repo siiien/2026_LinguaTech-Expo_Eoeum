@@ -458,7 +458,7 @@ $('#runMerge').onclick = async () => {
     else {
       MQ = []; renderMQ();
       const warn = r.warnings.length ? `<div class="msg warn">${r.warnings.map(esc).join('\n')}</div>` : '';
-      $('#mgmsg').innerHTML = `<div class="msg ok">${esc(r.db)} 에 합쳤습니다. 추가 ${esc(r.added.join(', ') || '없음')}, 바꿈 ${esc(r.replaced.join(', ') || '없음')}, 공유 채팅방 ${r.shared_rooms}개</div>${warn}
+      $('#mgmsg').innerHTML = `<div class="msg ok">${esc(r.db)} 에 합쳤습니다. 추가 ${esc(r.added.join(', ') || '없음')}, 설문과 합침 ${esc((r.combined||[]).join(', ') || '없음')}, 바꿈 ${esc(r.replaced.join(', ') || '없음')}, 공유 채팅방 ${r.shared_rooms}개</div>${warn}
         <div class="tablewrap"><table><tr><th>참여자</th><th>채팅방</th><th>사용 세션</th><th>검색 후보</th></tr>${
         r.participants.map(p => `<tr><td>${esc(p.participant_id)}</td><td>${p.chats}</td><td>${p.sessions_included}</td><td>${p.retrieval_pool}</td></tr>`).join('')}</table></div>`;
     }

@@ -291,10 +291,42 @@ class DbMergeTest(unittest.TestCase):
         self._gen(y, "P02", 1, 3, "다른 질문")
         with self.assertRaises(SystemExit):  # 같은 문항 ID, 다른 내용
             self.kdb.merge([x, y], self.tmp / "items.db")
+        self.assertFalse((self.tmp / "items.db").exists())  # 실패하면 합본을 만들지 않음
+        self.assertFalse((self.tmp / "items.db.merging").exists())
+
+    def test_survey_only_participant_combines_with_chat_data(self):
+        """설문만 있는 공용 DB(설문1 표 포함) + 같은 ID 의 카톡 DB → 한 사람으로 합쳐짐."""
         import sqlite3
-        con = sqlite3.connect(str(self.tmp / "items.db"))  # 미리 검사에서 걸리면 아무것도 들어가지 않음
-        self.assertEqual(con.execute("SELECT COUNT(*) FROM participant").fetchone()[0], 0)
+        survey = self.tmp / "survey.db"
+        con = self.kdb.connect(survey)
+        con.execute("CREATE TABLE survey1_item (item_id TEXT PRIMARY KEY, prompt_text TEXT NOT NULL)")
+        con.execute("CREATE TABLE survey1_answer (participant_id TEXT NOT NULL REFERENCES participant(participant_id), "
+                    "item_id TEXT NOT NULL REFERENCES survey1_item(item_id), answer_text TEXT, "
+                    "PRIMARY KEY (participant_id, item_id))")
+        con.executemany("INSERT INTO participant(participant_id) VALUES (?)", [("P01",), ("P03",)])
+        con.execute("INSERT INTO survey1_item VALUES ('D1_AGE', '나이')")
+        con.executemany("INSERT INTO survey1_answer VALUES (?, 'D1_AGE', '20대')", [("P01",), ("P03",)])
+        con.commit()
         con.close()
+        out = self.tmp / "combined.db"
+        r = self.kdb.merge([survey, self._only("P01", "s_P01.db")], out)
+        self.assertEqual(r["combined"], ["P01"])
+        self.assertEqual(r["counts"]["participant"], 2)
+        con = sqlite3.connect(str(out))
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM survey1_answer").fetchone()[0], 2)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM chat WHERE participant_id = 'P01'").fetchone()[0], 2)
+        con.close()
+        # 같은 문항 ID 에 다른 내용이면 멈추고 합본은 그대로
+        bad = self.tmp / "survey_bad.db"
+        shutil.copy(survey, bad)
+        con = sqlite3.connect(str(bad))
+        con.execute("UPDATE survey1_item SET prompt_text = '다른 질문'")
+        con.commit()
+        con.close()
+        before = out.stat().st_mtime
+        with self.assertRaises(SystemExit):
+            self.kdb.merge([bad], out)
+        self.assertEqual(out.stat().st_mtime, before)
 
     def test_not_a_db(self):
         p = self.tmp / "junk.db"

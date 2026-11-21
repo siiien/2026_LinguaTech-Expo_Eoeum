@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -215,7 +216,7 @@ def _split_cfg(text: str):
 
 
 def inspect_db(path: Path) -> Dict:
-    """합칠 DB 를 미리 읽어 참여자·문항·분할 조건을 확인한다. 카카오 연구 DB 가 아니면 오류."""
+    """합칠 DB 를 미리 읽어 참여자·분할 조건을 확인한다. 카카오 연구 DB 가 아니면 오류."""
     path = Path(path)
     if not path.is_file():
         raise SystemExit(f"[오류] 파일 없음: {path.name}")
@@ -232,9 +233,9 @@ def inspect_db(path: Path) -> Dict:
     info = {
         "file": path.name,
         "participants": [r[0] for r in con.execute("SELECT participant_id FROM participant ORDER BY 1")],
-        "items": dict(((r[0], (r[1], r[2])) for r in con.execute("SELECT item_id, kind, question FROM survey_item")))
-        if "survey_item" in tables else {},
+        "chat_pids": [r[0] for r in con.execute("SELECT DISTINCT participant_id FROM chat ORDER BY 1")],
         "split": _split_cfg(meta.get("build_config", "")),
+        "history": json.loads(meta.get("merged_sources") or "[]"),
         "pipeline_version": meta.get("pipeline_version"),
         "sample": "source" in meta,
         "messages": con.execute("SELECT COUNT(*) FROM message").fetchone()[0] if "message" in tables else 0,
@@ -243,26 +244,78 @@ def inspect_db(path: Path) -> Dict:
     return info
 
 
-# 부모 → 자식 순서. message·generation 은 번호(id)를 새로 매기므로 따로 처리
-_COPY = ["participant", "chat", "chat_fingerprint", "session", "fragment", "fragment_embedding", "d4_stats",
-         "survey_answer"]
+class MergeConflict(Exception):
+    pass
 
 
-def _copy_table(con: sqlite3.Connection, table: str, skip=(), ignore: bool = False) -> int:
-    if table not in _tables(con, "src"):
-        return 0
-    cols = [c for c in _cols(con, "main", table) if c in set(_cols(con, "src", table)) and c not in skip]
-    cl = ", ".join(cols)
-    verb = "INSERT OR IGNORE" if ignore else "INSERT"
-    return con.execute(f"{verb} INTO main.{table} ({cl}) SELECT {cl} FROM src.{table}").rowcount
+# 번호(id)를 새로 매기거나 따로 다루는 표. 나머지 표는 (설문1 처럼 schema.sql 에 없는 표 포함) 그대로 옮긴다
+_SPECIAL = {"message", "generation", "generation_fragment", "score", "shared_room", "meta"}
+
+
+def _q(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _pk(con: sqlite3.Connection, schema: str, table: str) -> List[str]:
+    rows = [r for r in con.execute(f"PRAGMA {schema}.table_info({_q(table)})") if r[5]]
+    return [r[1] for r in sorted(rows, key=lambda r: r[5])]
+
+
+def _parent_first(con: sqlite3.Connection, tables: set) -> List[str]:
+    """외래키 부모 표 → 자식 표 순서."""
+    deps = {t: ({r[2] for r in con.execute(f"PRAGMA src.foreign_key_list({_q(t)})")} & tables) - {t}
+            for t in tables}
+    order: List[str] = []
+    while deps:
+        ready = sorted(t for t, d in deps.items() if not d - set(order))
+        if not ready:  # 순환 — 남은 순서대로
+            ready = sorted(deps)
+        order += ready
+        for t in ready:
+            deps.pop(t)
+    return order
+
+
+def _merge_table(con: sqlite3.Connection, table: str) -> int:
+    """src 의 표를 main 으로. 키가 같은 행은 내용도 같아야 하고(같으면 건너뜀), 다르면 MergeConflict."""
+    if table not in _tables(con, "main"):
+        sql = con.execute("SELECT sql FROM src.sqlite_master WHERE type = 'table' AND name = ?",
+                          (table,)).fetchone()[0]
+        con.execute(sql)
+        for (isql,) in con.execute("SELECT sql FROM src.sqlite_master WHERE type = 'index' AND tbl_name = ? "
+                                   "AND sql IS NOT NULL", (table,)).fetchall():
+            con.execute(isql)
+    src_cols = set(_cols(con, "src", table))
+    cols = [c for c in _cols(con, "main", table) if c in src_cols]
+    cl = ", ".join(map(_q, cols))
+    pk = _pk(con, "main", table)
+    t = _q(table)
+    if pk and all(c in cols for c in pk):
+        others = [c for c in cols if c not in pk]
+        if others:
+            on = " AND ".join(f"s.{_q(c)} = m.{_q(c)}" for c in pk)
+            diff = " OR ".join(f"s.{_q(c)} IS NOT m.{_q(c)}" for c in others)
+            n = con.execute(f"SELECT COUNT(*) FROM src.{t} s JOIN main.{t} m ON {on} WHERE {diff}").fetchone()[0]
+            if n:
+                raise MergeConflict(f"{table}: 키({', '.join(pk)})가 같은데 내용이 다른 행 {n}개")
+        return con.execute(f"INSERT OR IGNORE INTO main.{t} ({cl}) SELECT {cl} FROM src.{t}").rowcount
+    return con.execute(f"INSERT INTO main.{t} ({cl}) SELECT {cl} FROM src.{t}").rowcount
+
+
+def _drop_chat_data(con: sqlite3.Connection, pid: str) -> None:
+    """참여자의 카톡 데이터(와 그 조각을 쓴 생성·채점)만 지운다. 설문은 남긴다."""
+    con.execute("DELETE FROM generation WHERE participant_id = ?", (pid,))  # → generation_fragment, score
+    con.execute("DELETE FROM d4_stats WHERE participant_id = ?", (pid,))
+    con.execute("DELETE FROM chat WHERE participant_id = ?", (pid,))  # → 지문·세션·메시지·조각·공유방
 
 
 def merge(sources: List[Path], db_path: Path, replace: bool = False) -> Dict:
-    """여러 사람이 만든 DB 를 db_path 하나로 합친다.
+    """여러 사람이 만든 DB 를 db_path 하나로 합친다. 실패하면 db_path 는 그대로 둔다.
 
-    - 같은 참여자 ID 가 이미 있으면 멈춘다. replace=True 면 기존 것을 지우고 새 것으로 바꾼다
-      (그 참여자의 설문·생성·채점 기록도 새 DB 것으로 바뀜).
-    - 설문 문항(survey_item)은 ID 가 같으면 내용도 같아야 한다.
+    - 같은 참여자의 카톡 데이터가 양쪽에 다 있으면 멈춘다. replace=True 면 기존 카톡 데이터를 새 것으로 바꾼다
+      (그 참여자의 생성·채점도 지움. 설문은 남김).
+    - 카톡 없이 설문만 있는 참여자와 같은 ID 의 카톡 데이터는 한 사람으로 합친다.
+    - 설문 문항·답변 등 나머지 표는 키가 같으면 내용도 같아야 한다. schema.sql 에 없는 표(설문1 등)도 옮긴다.
     - 생성 기록(gen_id)·메시지 번호는 새로 매긴다.
     - 다 넣은 뒤 참여자 사이의 공유 채팅방을 다시 찾는다.
     """
@@ -274,62 +327,75 @@ def merge(sources: List[Path], db_path: Path, replace: bool = False) -> Dict:
         raise SystemExit("[오류] 합칠 DB 와 결과 DB 가 같은 파일")
     if len(set(srcs)) != len(srcs):
         raise SystemExit("[오류] 같은 파일이 두 번 들어 있음")
-
     infos = [inspect_db(s) for s in srcs]
-    con = connect(db_path)
+
+    work = db_path.with_name(db_path.name + ".merging")  # 사본에서 작업하고 끝나면 바꿔치기
+    if work.exists():
+        work.unlink()
+    if db_path.exists():
+        shutil.copy2(db_path, work)
+    con = connect(work)
+
+    def fail(msg: str):
+        con.close()
+        if work.exists():
+            work.unlink()
+        raise SystemExit(msg)
+
     existing = {r[0] for r in con.execute("SELECT participant_id FROM participant")}
-    items = {r[0]: (r[1], r[2]) for r in con.execute("SELECT item_id, kind, question FROM survey_item")}
+    chat_pids = {r[0] for r in con.execute("SELECT DISTINCT participant_id FROM chat")}
     meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
-    history = json.loads(meta.get("merged_sources", "[]"))
+    history = json.loads(meta.get("merged_sources") or "[]")
 
     # ---- 미리 검사 (하나라도 걸리면 아무것도 넣지 않음)
     errors, warnings = [], []
     seen: Dict[str, str] = {}
     for info in infos:
-        for pid in info["participants"]:
+        for pid in info["chat_pids"]:
             if pid in seen:
-                errors.append(f"{pid}: {seen[pid]} 와 {info['file']} 에 모두 있음 — 참여자 ID 를 다르게 받아야 함")
+                errors.append(f"{pid}: {seen[pid]} 와 {info['file']} 에 모두 카톡 데이터가 있음 — 참여자 ID 를 다르게 받아야 함")
             seen[pid] = info["file"]
-        clash = sorted(set(info["participants"]) & existing)
+        clash = sorted(set(info["chat_pids"]) & chat_pids)
         if clash and not replace:
-            errors.append(f"{info['file']}: {', '.join(clash)} 이(가) 이미 합본에 있음 — 바꾸려면 '같은 참여자는 새 것으로' 선택")
-        for iid, v in info["items"].items():
-            if iid in items and items[iid] != v:
-                errors.append(f"{info['file']}: 설문 문항 {iid} 내용이 합본과 다름")
-            items.setdefault(iid, v)
+            errors.append(f"{info['file']}: {', '.join(clash)} 의 카톡 데이터가 이미 합본에 있음 — "
+                          "바꾸려면 '같은 참여자는 새 것으로' 선택")
         if info["sample"]:
             warnings.append(f"{info['file']}: 가상 샘플 DB 입니다")
     if errors:
-        con.close()
-        raise SystemExit("[오류] 합치지 않음\n- " + "\n- ".join(errors))
+        fail("[오류] 합치지 않음\n- " + "\n- ".join(errors))
 
     splits = {}
     if _split_cfg(meta.get("build_config", "")):
         splits["합본"] = _split_cfg(meta["build_config"])
     for h in history:
         if h.get("split"):
-            splits[h["file"]] = tuple(h["split"])
+            splits[h.get("file", "?")] = tuple(h["split"])
     for info in infos:
+        for h in info["history"]:
+            if h.get("split"):
+                splits[h.get("file", "?")] = tuple(h["split"])
         if info["split"]:
             splits[info["file"]] = info["split"]
     if len(set(splits.values())) > 1:
         warnings.append("80/20 분할 조건(holdout·방식·seed)이 DB마다 다름: "
                         + ", ".join(f"{k}={v}" for k, v in splits.items()))
 
-    added, replaced = [], []
+    added, replaced, combined = [], [], []
     con.commit()
     for src, info in zip(srcs, infos):
         con.execute("ATTACH DATABASE ? AS src", (str(src),))
+        clash = sorted(set(info["chat_pids"]) & chat_pids)
         try:
             with con:
-                clash = sorted(set(info["participants"]) & existing)
-                for pid in clash:  # → 채팅방·세션·메시지·조각·통계·설문·생성·채점 연쇄 삭제
-                    con.execute("DELETE FROM participant WHERE participant_id = ?", (pid,))
-                replaced += clash
-                _copy_table(con, "survey_item", ignore=True)  # 문항은 공통 — 같은 ID 는 위에서 내용 확인함
-                for t in _COPY:
-                    _copy_table(con, t)
-                _copy_table(con, "message", skip=("message_id",))
+                for pid in clash:
+                    _drop_chat_data(con, pid)
+                tables = {t for t in _tables(con, "src") if not t.startswith("sqlite_")} - _SPECIAL
+                for t in _parent_first(con, tables):
+                    _merge_table(con, t)
+                if "message" in _tables(con, "src"):
+                    cols = [c for c in _cols(con, "main", "message") if c != "message_id"]
+                    cl = ", ".join(cols)
+                    con.execute(f"INSERT INTO main.message ({cl}) SELECT {cl} FROM src.message ORDER BY message_id")
                 if "generation" in _tables(con, "src"):
                     gcols = [c for c in _cols(con, "main", "generation")
                              if c != "gen_id" and c in set(_cols(con, "src", "generation"))]
@@ -352,14 +418,19 @@ def merge(sources: List[Path], db_path: Path, replace: bool = False) -> Dict:
                     con.execute("INSERT OR IGNORE INTO main.shared_room SELECT * FROM src.shared_room "
                                 "WHERE chat_key_a IN (SELECT chat_key FROM main.chat) "
                                 "AND chat_key_b IN (SELECT chat_key FROM main.chat)")
-        except sqlite3.IntegrityError as e:
+        except (sqlite3.IntegrityError, MergeConflict) as e:
             con.execute("DETACH DATABASE src")
-            con.close()
-            raise SystemExit(f"[오류] {info['file']} 합치는 중 중단 (앞의 DB 는 들어감): {e}")
+            fail(f"[오류] {info['file']} 를 합치다 멈춤 — 합본은 바뀌지 않음: {e}")
         con.execute("DETACH DATABASE src")
+        replaced += clash
+        added += [p for p in info["participants"] if p not in existing]
+        combined += [p for p in info["participants"] if p in existing and p not in clash]
         existing |= set(info["participants"])
-        added += [p for p in info["participants"] if p not in replaced]
+        chat_pids |= set(info["chat_pids"])
+        for h in info["history"]:  # 이미 합본이었던 DB 는 그 출처도 남긴다
+            history.append(dict(h, via=info["file"]))
         history.append({"file": info["file"], "participants": info["participants"],
+                        "chat_participants": info["chat_pids"],
                         "split": list(info["split"]) if info["split"] else None,
                         "pipeline_version": info["pipeline_version"],
                         "merged_at": datetime.now().isoformat(timespec="seconds")})
@@ -369,15 +440,15 @@ def merge(sources: List[Path], db_path: Path, replace: bool = False) -> Dict:
         con.execute("INSERT OR REPLACE INTO meta VALUES ('merged_sources', ?)",
                     (json.dumps(history, ensure_ascii=False),))
         con.execute("INSERT OR REPLACE INTO meta VALUES ('pipeline_version', ?)", (kp.VERSION,))
+    if con.execute("PRAGMA foreign_key_check").fetchall():
+        fail("[오류] 외래키 불일치 — 합본은 바뀌지 않음")
     counts = _counts(con)
     summary = [dict(zip(("participant_id", "chats", "sessions_included", "retrieval_pool"), r))
                for r in con.execute("SELECT * FROM v_participant_summary ORDER BY 1")]
-    bad = con.execute("PRAGMA foreign_key_check").fetchall()
     con.close()
-    if bad:
-        raise SystemExit(f"[오류] 외래키 불일치 {len(bad)}건")
-    return {"added": added, "replaced": replaced, "warnings": warnings, "shared_rooms": n_shared,
-            "counts": counts, "participants": summary}
+    os.replace(str(work), str(db_path))
+    return {"added": added, "replaced": replaced, "combined": sorted(set(combined)), "warnings": warnings,
+            "shared_rooms": n_shared, "counts": counts, "participants": summary}
 
 
 def build_sample(db_path: Path) -> Dict[str, int]:
@@ -422,7 +493,8 @@ def main(argv=None) -> int:
         r = merge([Path(p) for p in args.merge], Path(db), replace=args.replace)
         for w in r["warnings"]:
             print("경고: " + w)
-        print(f"추가: {', '.join(r['added']) or '없음'}   바꿈: {', '.join(r['replaced']) or '없음'}   "
+        print(f"추가: {', '.join(r['added']) or '없음'}   기존 참여자와 합침: {', '.join(r['combined']) or '없음'}   "
+              f"바꿈: {', '.join(r['replaced']) or '없음'}   "
               f"공유 채팅방: {r['shared_rooms']}")
         for p in r["participants"]:
             print(f"  {p['participant_id']}: 채팅방 {p['chats']}, 사용 세션 {p['sessions_included']}, "
